@@ -107,7 +107,11 @@ object Mp3Merger {
         buffer[3] = header.toByte()
     }
 
-    private fun copyFrames(input: BufferedInputStream, output: OutputStream): Int? {
+    private fun copyFrames(
+        input: BufferedInputStream,
+        output: OutputStream,
+        track: Track
+    ): Int? {
         var lastHeader: Int? = null
 
         input.mark(10)
@@ -129,7 +133,17 @@ object Mp3Merger {
 
         var header = readHeader(input) ?: return null
         var firstFrame = true
+        var timeMs = 0.0
         val frame = ByteArray(2048)
+
+        val startMs = track.trimStartMs.coerceAtLeast(0L)
+        val endMs = when {
+            track.trimEndMs > 0L -> track.trimEndMs
+            track.durationMs > 0L -> track.durationMs
+            else -> Long.MAX_VALUE
+        }
+        val cutStartMs = track.cutStartMs
+        val cutEndMs = track.cutEndMs
 
         while (true) {
             while (!validHeader(header)) {
@@ -149,11 +163,18 @@ object Mp3Merger {
             putHeader(frame, header)
             if (readFully(input, frame, 4, length - 4) < length - 4) return lastHeader
 
+            val frameMs = samplesPerFrame(header) * 1000.0 / sampleRate(header)
+            val inRange = timeMs >= startMs - 0.5 && timeMs < endMs - 0.5
+            val inCut = cutStartMs >= 0L && cutEndMs > cutStartMs &&
+                    timeMs >= cutStartMs - 0.5 && timeMs < cutEndMs - 0.5
+
             if (!(firstFrame && isInfoFrame(frame, length))) {
-                output.write(frame, 0, length)
                 lastHeader = header
+                if (inRange && !inCut) output.write(frame, 0, length)
             }
+
             firstFrame = false
+            timeMs += frameMs
             header = readHeader(input) ?: return lastHeader
         }
     }
@@ -171,14 +192,14 @@ object Mp3Merger {
 
     fun merge(
         context: Context,
-        uris: List<Uri>,
+        tracks: List<Track>,
         pauseSeconds: Int,
         progress: (Float, Int) -> Unit
     ): Uri {
         val resolver = context.contentResolver
-        val sizes = uris.map { uri ->
+        val sizes = tracks.map { track ->
             try {
-                resolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: 0L
+                resolver.openAssetFileDescriptor(track.uri, "r")?.use { it.length } ?: 0L
             } catch (e: Exception) {
                 0L
             }.coerceAtLeast(0L)
@@ -202,13 +223,13 @@ object Mp3Merger {
                 var doneBytes = 0L
                 var lastReport = 0L
 
-                for ((index, uri) in uris.withIndex()) {
+                for ((index, track) in tracks.withIndex()) {
                     if (index > 0 && pauseSeconds > 0 && lastHeader != null) {
                         writeSilence(output, lastHeader!!, pauseSeconds)
                     }
 
                     val base = doneBytes
-                    val raw = CountingInputStream(resolver.openInputStream(uri)!!) { count ->
+                    val raw = CountingInputStream(resolver.openInputStream(track.uri)!!) { count ->
                         doneBytes += count
                         val now = System.currentTimeMillis()
                         if (now - lastReport > 100) {
@@ -218,7 +239,7 @@ object Mp3Merger {
                     }
 
                     raw.buffered(256 * 1024).use { input ->
-                        copyFrames(input, output)?.let { lastHeader = it }
+                        copyFrames(input, output, track)?.let { lastHeader = it }
                     }
 
                     doneBytes = base + sizes[index]

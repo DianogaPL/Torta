@@ -1,6 +1,7 @@
 package pl.torta
 
 import android.app.Application
+import android.media.MediaPlayer
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -16,7 +17,36 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-data class Track(val uri: Uri, val name: String, val durationMs: Long)
+data class Track(
+    val uri: Uri,
+    val name: String,
+    val durationMs: Long,
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = durationMs,
+    val cutStartMs: Long = -1L,
+    val cutEndMs: Long = -1L
+) {
+    val effectiveEndMs: Long
+        get() = when {
+            trimEndMs <= 0L -> durationMs
+            trimEndMs > durationMs -> durationMs
+            else -> trimEndMs
+        }
+
+    val isTrimmed: Boolean
+        get() = trimStartMs > 0L ||
+                (durationMs > 0L && effectiveEndMs < durationMs) ||
+                (cutStartMs >= 0L && cutEndMs > cutStartMs)
+
+    val trimmedDurationMs: Long
+        get() {
+            val base = (effectiveEndMs - trimStartMs).coerceAtLeast(0L)
+            if (cutStartMs < 0L || cutEndMs <= cutStartMs) return base
+            val overlapStart = maxOf(trimStartMs, cutStartMs)
+            val overlapEnd = minOf(effectiveEndMs, cutEndMs)
+            return (base - (overlapEnd - overlapStart).coerceAtLeast(0L)).coerceAtLeast(0L)
+        }
+}
 
 class MergeViewModel(app: Application) : AndroidViewModel(app) {
     val tracks = mutableStateListOf<Track>()
@@ -25,9 +55,12 @@ class MergeViewModel(app: Application) : AndroidViewModel(app) {
     var progress by mutableFloatStateOf(0f)
     var currentIndex by mutableIntStateOf(0)
     var message by mutableStateOf<String?>(null)
+    var playingUri by mutableStateOf<Uri?>(null)
+
+    private var player: MediaPlayer? = null
 
     val totalMs: Long
-        get() = tracks.sumOf { it.durationMs } +
+        get() = tracks.sumOf { it.trimmedDurationMs } +
                 (if (tracks.size > 1) (tracks.size - 1) * pauseSec * 1000L else 0L)
 
     fun add(uris: List<Uri>) = viewModelScope.launch {
@@ -76,21 +109,60 @@ class MergeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun remove(index: Int) {
+        if (tracks.getOrNull(index)?.uri == playingUri) stopPlayback()
         tracks.removeAt(index)
+    }
+
+    fun updateTrim(index: Int, start: Long, end: Long, cutStart: Long, cutEnd: Long) {
+        val track = tracks.getOrNull(index) ?: return
+        tracks[index] = track.copy(
+            trimStartMs = start.coerceIn(0L, track.durationMs),
+            trimEndMs = end.coerceIn(0L, track.durationMs),
+            cutStartMs = cutStart,
+            cutEndMs = cutEnd
+        )
+    }
+
+    fun togglePlay(uri: Uri) {
+        if (playingUri == uri) {
+            stopPlayback()
+            return
+        }
+        stopPlayback()
+        try {
+            val p = MediaPlayer().apply {
+                setDataSource(getApplication(), uri)
+                setOnCompletionListener { stopPlayback() }
+                prepare()
+                start()
+            }
+            player = p
+            playingUri = uri
+        } catch (e: Exception) {
+            stopPlayback()
+            message = "Nie można odtworzyć: ${e.message}"
+        }
+    }
+
+    private fun stopPlayback() {
+        player?.release()
+        player = null
+        playingUri = null
     }
 
     fun merge() {
         if (tracks.size < 2 || busy) return
+        stopPlayback()
         busy = true
         progress = 0f
         currentIndex = 0
         message = null
-        val uris = tracks.map { it.uri }
+        val snapshot = tracks.toList()
 
         viewModelScope.launch {
             message = try {
                 withContext(Dispatchers.IO) {
-                    Mp3Merger.merge(getApplication(), uris, pauseSec) { fraction, index ->
+                    Mp3Merger.merge(getApplication(), snapshot, pauseSec) { fraction, index ->
                         progress = fraction
                         currentIndex = index
                     }
@@ -101,6 +173,11 @@ class MergeViewModel(app: Application) : AndroidViewModel(app) {
             }
             busy = false
         }
+    }
+
+    override fun onCleared() {
+        stopPlayback()
+        super.onCleared()
     }
 }
 
